@@ -6,14 +6,16 @@ const root=document.querySelector('#app');
 const env=import.meta.env;
 const required=['VITE_FIREBASE_API_KEY','VITE_FIREBASE_AUTH_DOMAIN','VITE_FIREBASE_PROJECT_ID','VITE_FIREBASE_APP_ID','VITE_SUPABASE_URL','VITE_SUPABASE_ANON_KEY'];
 function el(tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=String(text);if(cls)n.className=cls;return n}
-function button(label,fn){const b=el('button',label);b.onclick=()=>Promise.resolve().then(fn).catch(showError);return b}
+function button(label,fn){const b=el('button',label);b.type='button';b.onclick=async()=>{if(b.disabled)return;b.disabled=true;try{await fn()}catch(error){showError(error)}finally{b.disabled=false}};return b}
 let notice;
+let lastError='';
 function showError(error){
  const code=error?.code??'';
  const messages={'auth/unauthorized-domain':'Add this domain to Firebase Authentication authorized domains.',
  'auth/popup-blocked':'Allow sign-in popups and retry.','auth/popup-closed-by-user':'Sign-in was cancelled.',
  '42501':'This account does not have admin access.'};
- if(notice)notice.textContent=messages[code]??error?.publicMessage??'Request failed. Check your admin account and try again.';
+ lastError=messages[code]??error?.publicMessage??'Request failed. Check your admin account and try again.';
+ if(notice)notice.textContent=lastError;
 }
 function page(title){root.replaceChildren();const main=el('main');main.append(el('h1',title));root.append(main);notice=el('p','','notice');main.append(notice);return main}
 if(required.some(k=>!env[k])){page('Configuration required').append(el('p','Set the environment variables described in README.md.'))}
@@ -22,7 +24,7 @@ const app=initializeApp({apiKey:env.VITE_FIREBASE_API_KEY,authDomain:env.VITE_FI
 const auth=getAuth(app);
 const db=createClient(env.VITE_SUPABASE_URL,env.VITE_SUPABASE_ANON_KEY,{accessToken:async()=>auth.currentUser?await auth.currentUser.getIdToken():null});
 async function rpc(name,params={}){const {data,error}=await db.rpc(name,params);if(error)throw error;return data}
-let stores=[],selected=null,activeView='Dashboard',query='',orderFilter='All',orders=[],inventory=[];
+let stores=[],selected=null,activeView='Dashboard',query='',orderFilter='All',orders=[],inventory=[],loading=false,requestId=0;
 async function login(){await signInWithPopup(auth,new GoogleAuthProvider())}
 async function bridge(user){
  if((await user.getIdTokenResult()).claims.role==='authenticated')return;
@@ -34,20 +36,24 @@ function form(title,fields,save){
  const dialog=el('dialog');const f=el('form');f.append(el('h2',title));const inputs={};
  for(const [key,label,value,type] of fields){const l=el('label',label);const i=el('input');i.type=type||'text';if(i.type==='checkbox')i.checked=value===true;else i.value=value??'';if(i.type!=='checkbox')i.required=true;if(i.type==='number')i.step='any';l.append(i);f.append(l);inputs[key]=i}
  const submit=el('button','Save');submit.type='submit';f.append(submit,button('Cancel',()=>dialog.close()));
- f.onsubmit=async e=>{e.preventDefault();submit.disabled=true;try{const values={};for(const [k,i] of Object.entries(inputs))values[k]=i.type==='checkbox'?i.checked:i.type==='number'?Number(i.value):i.value;await save(values);dialog.close();await dashboard()}catch{showError()}finally{submit.disabled=false}};
+ const formError=el('p','','notice');f.append(formError);
+ f.onsubmit=async e=>{e.preventDefault();submit.disabled=true;try{const values={};for(const [k,i] of Object.entries(inputs))values[k]=i.type==='checkbox'?i.checked:i.type==='number'?Number(i.value):i.value;await save(values);dialog.close();await dashboard()}catch(error){formError.textContent=error?.message??'Could not save changes. Please retry.'}finally{submit.disabled=false}};
  dialog.append(f);document.body.append(dialog);dialog.onclose=()=>dialog.remove();dialog.showModal();
 }
 function editStore(s={}){form('Store details',[
  ['name','Name',s.name],['address','Address',s.address],['lat','Latitude',s.lat,'number'],['lng','Longitude',s.lng,'number'],['radius','Radius km',s.service_radius_km,'number'],['active','Active',s.is_active,'checkbox'],['configured','Verified configuration',s.is_configured,'checkbox']
- ],v=>rpc('admin_save_store',{p_id:s.id??null,p_name:v.name,p_address:v.address,p_lat:v.lat,p_lng:v.lng,p_radius:v.radius,p_active:v.active,p_configured:v.configured}))}
-function editStock(i){form(i.name,[['qty','Stock',i.stock_qty,'number'],['price','Price',i.price,'number'],['active','Available',i.is_active,'checkbox']],v=>rpc('admin_save_inventory',{p_store:selected,p_product:i.id,p_qty:v.qty,p_price:v.price,p_active:v.active}))}
+ ],v=>{if(!v.name.trim()||!v.address.trim()||!Number.isFinite(v.lat)||Math.abs(v.lat)>90||!Number.isFinite(v.lng)||Math.abs(v.lng)>180||!Number.isFinite(v.radius)||v.radius<.01||v.radius>100)throw Error('Enter a valid name, address, coordinates and radius.');return rpc('admin_save_store',{p_id:s.id??null,p_name:v.name.trim(),p_address:v.address.trim(),p_lat:v.lat,p_lng:v.lng,p_radius:v.radius,p_active:v.active,p_configured:v.configured})})}
+function editStock(i){form(i.name,[['qty','Stock',i.stock_qty,'number'],['price','Price',i.price,'number'],['active','Available',i.is_active,'checkbox']],v=>{if(!Number.isInteger(v.qty)||v.qty<0||v.qty>10000000||!Number.isFinite(v.price)||v.price<0||v.price>1000000)throw Error('Enter valid stock and price.');return rpc('admin_save_inventory',{p_store:selected,p_product:i.id,p_qty:v.qty,p_price:v.price,p_active:v.active})})}
 function card(title,body,action){const c=el('article',null,'card');c.append(el('h3',title));if(body)c.append(el('p',body,'muted'));if(action)c.append(action);return c}
 function badge(value){const s=String(value??'new');return el('span',s.replaceAll('_',' '),'badge '+(['delivered','ready_for_pickup','active'].includes(s.toLowerCase())?'success':s==='cancelled'?'danger':'pending'))}
 function detail(title,data){const d=el('dialog',null,'detail-dialog');d.append(el('h2',title),el('pre',JSON.stringify(data,null,2)),button('Close',()=>d.close()));document.body.append(d);d.onclose=()=>d.remove();d.showModal()}
 async function dashboard(){
- stores=await rpc('admin_store_list');if(!stores.some(s=>s.id===selected))selected=stores[0]?.id??null;
- [orders,inventory]=await Promise.all([rpc('admin_store_orders',{p_store:selected}),selected?rpc('admin_inventory',{p_store:selected}):Promise.resolve([])]);
- render();
+ const id=++requestId;loading=true;render();
+ try{const nextStores=await rpc('admin_store_list');if(id!==requestId)return;
+  stores=nextStores;const nextSelected=stores.some(s=>s.id===selected)?selected:stores[0]?.id??null;
+  const [nextOrders,nextInventory]=await Promise.all([rpc('admin_store_orders',{p_store:nextSelected}),nextSelected?rpc('admin_inventory',{p_store:nextSelected}):Promise.resolve([])]);
+  if(id!==requestId)return;selected=nextSelected;orders=nextOrders;inventory=nextInventory;
+ }catch(error){if(id===requestId)showError(error)}finally{if(id===requestId){loading=false;render()}}
 }
 function render(){
  root.replaceChildren();const shell=el('div',null,'shell');root.append(shell);
@@ -58,7 +64,7 @@ function render(){
  const main=el('main',null,'workspace');shell.append(main);const header=el('header',null,'header');header.append(el('h1',activeView));
  const controls=el('div',null,'header-controls');if(stores.length){const select=el('select');select.setAttribute('aria-label','Select store');for(const s of stores){const o=el('option',s.name);o.value=s.id;select.append(o)}select.value=selected??'';select.onchange=()=>{selected=select.value;dashboard().catch(showError)};controls.append(select)}controls.append(button('↻ Refresh',dashboard));header.append(controls);main.append(header);
  const mobileNav=nav.cloneNode(true);mobileNav.className='mobile-nav';for(let i=0;i<mobileNav.children.length;i++)mobileNav.children[i].onclick=()=>{activeView=['Dashboard','Orders','Inventory','Stores','Reports'][i];query='';render()};main.append(mobileNav);
- const content=el('div',null,'content');main.append(content);notice=el('p','','notice');content.append(notice);
+ const content=el('div',null,'content');main.append(content);notice=el('p',lastError,'notice');content.append(notice);if(loading)content.append(el('p','Loading latest data…','subtitle'));
  if(['Orders','Inventory','Stores'].includes(activeView)){const search=el('input');search.type='search';search.placeholder='Search '+activeView.toLowerCase();search.className='search';search.value=query;search.oninput=()=>{query=search.value;const pos=search.selectionStart;render();const next=document.querySelector('.search');next.focus();next.setSelectionRange(pos,pos)};content.append(search)}
  const heading=(title,action)=>{const h=el('div',null,'section-heading');h.append(el('h2',title));if(action)h.append(action);content.append(h)};
  const empty=message=>content.append(card(message));
@@ -75,5 +81,5 @@ function render(){
   content.append(el('p','Performance and recent admin activity','subtitle'));heading('Insights & activity');const grid=el('div',null,'grid');grid.append(card('Store metrics & low stock','View live performance and inventory alerts.',button('View report →',async()=>detail('Store metrics',await rpc('admin_store_metrics',{p_store:selected})))),card('Recent audit events','Review recent admin changes.',button('View activity →',async()=>detail('Recent audit events',await rpc('admin_recent_audit')))));content.append(grid);
  }
 }
-onAuthStateChanged(auth,async user=>{try{if(!user){page('Vegetable Admin').append(button('Sign in with Google',login));return}page('Checking access');await bridge(user);await dashboard()}catch(error){page('Access unavailable').append(button('Sign out',()=>signOut(auth)),button('Retry',()=>dashboard()));showError(error)}});
+onAuthStateChanged(auth,async user=>{const id=++requestId;try{if(!user){stores=[];orders=[];inventory=[];selected=null;page('Vegetable Admin').append(button('Sign in with Google',login));return}page('Checking access');await bridge(user);if(id!==requestId)return;await dashboard()}catch(error){if(id!==requestId)return;page('Access unavailable').append(button('Sign out',()=>signOut(auth)),button('Retry',()=>dashboard()));showError(error)}});
 }
