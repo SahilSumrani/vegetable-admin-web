@@ -8,7 +8,13 @@ const required=['VITE_FIREBASE_API_KEY','VITE_FIREBASE_AUTH_DOMAIN','VITE_FIREBA
 function el(tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=String(text);if(cls)n.className=cls;return n}
 function button(label,fn){const b=el('button',label);b.onclick=()=>Promise.resolve().then(fn).catch(showError);return b}
 let notice;
-function showError(){if(notice)notice.textContent='Request failed. Check access and values, then retry.'}
+function showError(error){
+ const code=error?.code??'';
+ const messages={'auth/unauthorized-domain':'Add this domain to Firebase Authentication authorized domains.',
+ 'auth/popup-blocked':'Allow sign-in popups and retry.','auth/popup-closed-by-user':'Sign-in was cancelled.',
+ '42501':'This account does not have admin access.'};
+ if(notice)notice.textContent=messages[code]??error?.publicMessage??'Request failed. Check your admin account and try again.';
+}
 function page(title){root.replaceChildren();const main=el('main');main.append(el('h1',title));root.append(main);notice=el('p','','notice');main.append(notice);return main}
 if(required.some(k=>!env[k])){page('Configuration required').append(el('p','Set the environment variables described in README.md.'))}
 else {
@@ -22,7 +28,7 @@ async function bridge(user){
  if((await user.getIdTokenResult()).claims.role==='authenticated')return;
  const token=await user.getIdToken();
  const r=await fetch(env.VITE_SUPABASE_URL+'/functions/v1/ensure-supabase-auth-role',{method:'POST',headers:{apikey:env.VITE_SUPABASE_ANON_KEY,Authorization:'Bearer '+token,'Content-Type':'application/json'},body:'{}'});
- if(!r.ok)throw Error();await user.getIdToken(true);
+ if(!r.ok){const e=new Error();e.publicMessage='Firebase role bridge failed ('+r.status+'). Contact the administrator.';throw e}await user.getIdToken(true);
 }
 function form(title,fields,save){
  const dialog=el('dialog');const f=el('form');f.append(el('h2',title));const inputs={};
@@ -49,5 +55,5 @@ async function dashboard(){
  async function reportsView(){const c=reset();if(selected)c.append(el('pre',JSON.stringify(await rpc('admin_store_metrics',{p_store:selected}),null,2)));c.append(el('pre',JSON.stringify(await rpc('admin_recent_audit'),null,2)))}
  storesView();
 }
-onAuthStateChanged(auth,async user=>{try{if(!user){page('Vegetable Admin').append(button('Sign in with Google',login));return}page('Checking access');await bridge(user);await dashboard()}catch{page('Access unavailable').append(el('p','An existing linked admin account is required.'),button('Sign out',()=>signOut(auth)))}});
+onAuthStateChanged(auth,async user=>{try{if(!user){page('Vegetable Admin').append(button('Sign in with Google',login));return}page('Checking access');await bridge(user);await dashboard()}catch(error){page('Access unavailable').append(button('Sign out',()=>signOut(auth)),button('Retry',()=>dashboard()));showError(error)}});
 }
