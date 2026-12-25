@@ -22,7 +22,7 @@ const app=initializeApp({apiKey:env.VITE_FIREBASE_API_KEY,authDomain:env.VITE_FI
 const auth=getAuth(app);
 const db=createClient(env.VITE_SUPABASE_URL,env.VITE_SUPABASE_ANON_KEY,{accessToken:async()=>auth.currentUser?await auth.currentUser.getIdToken():null});
 async function rpc(name,params={}){const {data,error}=await db.rpc(name,params);if(error)throw error;return data}
-let stores=[],selected=null;
+let stores=[],selected=null,activeView='Dashboard',query='',orderFilter='All',orders=[],inventory=[];
 async function login(){await signInWithPopup(auth,new GoogleAuthProvider())}
 async function bridge(user){
  if((await user.getIdTokenResult()).claims.role==='authenticated')return;
@@ -41,19 +41,39 @@ function editStore(s={}){form('Store details',[
  ['name','Name',s.name],['address','Address',s.address],['lat','Latitude',s.lat,'number'],['lng','Longitude',s.lng,'number'],['radius','Radius km',s.service_radius_km,'number'],['active','Active',s.is_active,'checkbox'],['configured','Verified configuration',s.is_configured,'checkbox']
  ],v=>rpc('admin_save_store',{p_id:s.id??null,p_name:v.name,p_address:v.address,p_lat:v.lat,p_lng:v.lng,p_radius:v.radius,p_active:v.active,p_configured:v.configured}))}
 function editStock(i){form(i.name,[['qty','Stock',i.stock_qty,'number'],['price','Price',i.price,'number'],['active','Available',i.is_active,'checkbox']],v=>rpc('admin_save_inventory',{p_store:selected,p_product:i.id,p_qty:v.qty,p_price:v.price,p_active:v.active}))}
+function card(title,body,action){const c=el('article',null,'card');c.append(el('h3',title));if(body)c.append(el('p',body,'muted'));if(action)c.append(action);return c}
+function badge(value){const s=String(value??'new');return el('span',s.replaceAll('_',' '),'badge '+(['delivered','ready_for_pickup','active'].includes(s.toLowerCase())?'success':s==='cancelled'?'danger':'pending'))}
+function detail(title,data){const d=el('dialog',null,'detail-dialog');d.append(el('h2',title),el('pre',JSON.stringify(data,null,2)),button('Close',()=>d.close()));document.body.append(d);d.onclose=()=>d.remove();d.showModal()}
 async function dashboard(){
  stores=await rpc('admin_store_list');if(!stores.some(s=>s.id===selected))selected=stores[0]?.id??null;
- const m=page('Admin workspace');m.append(button('Sign out',()=>signOut(auth)));
- const nav=el('nav');m.append(nav);
- for(const [label,fn] of [['Stores',storesView],['Inventory',stockView],['Orders',ordersView],['Reports',reportsView]])nav.append(button(label,fn));
- const select=el('select');for(const s of stores){const o=el('option',s.name);o.value=s.id;select.append(o)}select.value=selected??'';select.onchange=()=>{selected=select.value;dashboard().catch(showError)};m.append(select);
- const content=el('section');m.append(content);
- function reset(){content.replaceChildren();return content}
- function storesView(){const c=reset();c.append(button('Add store',()=>editStore()));for(const s of stores)c.append(button(s.name+' · Edit',()=>editStore(s)))}
- async function stockView(){const c=reset();if(!selected)return;const data=await rpc('admin_inventory',{p_store:selected});for(const i of data)c.append(button(i.name+' · '+(i.stock_qty??'Unset')+' · '+(i.price??'Unset')+' · Edit',()=>editStock(i)))}
- async function ordersView(){const c=reset();const orders=await rpc('admin_store_orders',{p_store:selected});for(const o of orders){const card=el('article');card.append(el('h3',o.status+' · '+o.total),el('p',o.id),button('Details',async()=>{const d=await rpc('admin_order_detail',{p_order:o.id});card.append(el('pre',JSON.stringify(d,null,2)))}));if(o.status==='preparing')card.append(button('Mark ready',async()=>{if(confirm('Confirm packed?')){await rpc('mark_store_order_ready',{p_order_id:o.id});await ordersView()}}));if(['preparing','ready_for_pickup'].includes(o.status))card.append(button('Cancel',async()=>{if(confirm('Cancel and restore stock?')){await rpc('admin_cancel_store_order',{p_order:o.id});await ordersView()}}));if(o.status==='ready_for_pickup')card.append(button('Assign rider',async()=>{const riders=await rpc('admin_available_riders');const d=el('dialog');for(const r of riders)d.append(button(r.name??r.id,async()=>{await rpc('admin_dispatch_store_order',{p_order:o.id,p_rider:r.id});d.close();await ordersView()}));d.append(button('Close',()=>d.close()));document.body.append(d);d.onclose=()=>d.remove();d.showModal()}));c.append(card)}}
- async function reportsView(){const c=reset();if(selected)c.append(el('pre',JSON.stringify(await rpc('admin_store_metrics',{p_store:selected}),null,2)));c.append(el('pre',JSON.stringify(await rpc('admin_recent_audit'),null,2)))}
- storesView();
+ [orders,inventory]=await Promise.all([rpc('admin_store_orders',{p_store:selected}),selected?rpc('admin_inventory',{p_store:selected}):Promise.resolve([])]);
+ render();
+}
+function render(){
+ root.replaceChildren();const shell=el('div',null,'shell');root.append(shell);
+ const sidebar=el('aside',null,'sidebar');sidebar.append(el('div','✦  Fresh Admin','brand'));
+ const nav=el('nav');for(const [label,icon] of [['Dashboard','▦'],['Orders','▤'],['Inventory','▣'],['Stores','▥'],['Reports','◫']])nav.append(button(icon+'  '+label,()=>{activeView=label;query='';render()}));
+ for(const b of nav.children)if(b.textContent.endsWith(activeView))b.classList.add('active');sidebar.append(nav);
+ sidebar.append(el('div',auth.currentUser?.email??'Admin','account'),button('Sign out',()=>signOut(auth)));shell.append(sidebar);
+ const main=el('main',null,'workspace');shell.append(main);const header=el('header',null,'header');header.append(el('h1',activeView));
+ const controls=el('div',null,'header-controls');if(stores.length){const select=el('select');select.setAttribute('aria-label','Select store');for(const s of stores){const o=el('option',s.name);o.value=s.id;select.append(o)}select.value=selected??'';select.onchange=()=>{selected=select.value;dashboard().catch(showError)};controls.append(select)}controls.append(button('↻ Refresh',dashboard));header.append(controls);main.append(header);
+ const mobileNav=nav.cloneNode(true);mobileNav.className='mobile-nav';for(let i=0;i<mobileNav.children.length;i++)mobileNav.children[i].onclick=()=>{activeView=['Dashboard','Orders','Inventory','Stores','Reports'][i];query='';render()};main.append(mobileNav);
+ const content=el('div',null,'content');main.append(content);notice=el('p','','notice');content.append(notice);
+ if(['Orders','Inventory','Stores'].includes(activeView)){const search=el('input');search.type='search';search.placeholder='Search '+activeView.toLowerCase();search.className='search';search.value=query;search.oninput=()=>{query=search.value;const pos=search.selectionStart;render();const next=document.querySelector('.search');next.focus();next.setSelectionRange(pos,pos)};content.append(search)}
+ const heading=(title,action)=>{const h=el('div',null,'section-heading');h.append(el('h2',title));if(action)h.append(action);content.append(h)};
+ const empty=message=>content.append(card(message));
+ const orderCard=o=>{const c=card('Order #'+String(o.id).slice(0,8),'₹'+(o.total??'—'));c.classList.add('order-card');c.append(badge(o.status));const actions=el('div',null,'actions');actions.append(button('Details',async()=>detail('Order details',await rpc('admin_order_detail',{p_order:o.id}))));if(o.status==='preparing')actions.append(button('Mark ready',async()=>{if(confirm('Confirm packed?')){await rpc('mark_store_order_ready',{p_order_id:o.id});await dashboard()}}));if(o.status==='ready_for_pickup')actions.append(button('Assign rider',async()=>{const riders=await rpc('admin_available_riders');const d=el('dialog',null,'detail-dialog');d.append(el('h2','Assign rider'));for(const r of riders)d.append(button(r.name??r.id,async()=>{await rpc('admin_dispatch_store_order',{p_order:o.id,p_rider:r.id});d.close();await dashboard()}));d.append(button('Close',()=>d.close()));document.body.append(d);d.onclose=()=>d.remove();d.showModal()}));if(['preparing','ready_for_pickup'].includes(o.status))actions.append(button('Cancel order',async()=>{if(confirm('Cancel and restore stock?')){await rpc('admin_cancel_store_order',{p_order:o.id});await dashboard()}}));c.append(actions);return c};
+ if(activeView==='Dashboard'){
+  content.append(el('p','Your store at a glance','subtitle'));const metrics=el('div',null,'metrics');for(const [label,value,icon] of [['Total orders',orders.length,'▤'],['Active orders',orders.filter(o=>['preparing','ready_for_pickup'].includes(o.status)).length,'◷'],['Products',inventory.length,'▣'],['Low stock',inventory.filter(i=>Number(i.stock_qty??0)<=5).length,'!']]){const c=card(label);c.prepend(el('span',icon,'metric-icon'));c.append(el('strong',value,'metric-value'));metrics.append(c)}content.append(metrics);heading('Recent orders',button('View all →',()=>{activeView='Orders';render()}));const grid=el('div',null,'grid');grid.append(...orders.slice(0,4).map(orderCard));content.append(grid);if(!orders.length)empty('No orders yet');
+ }else if(activeView==='Orders'){
+  content.append(el('p','Track and manage every order','subtitle'));const filters=el('div',null,'filters');for(const f of ['All','preparing','ready_for_pickup','delivered','cancelled']){const b=button(f.replaceAll('_',' '),()=>{orderFilter=f;render()});if(orderFilter===f)b.classList.add('active');filters.append(b)}content.append(filters);const filtered=orders.filter(o=>(orderFilter==='All'||o.status===orderFilter)&&Object.values(o).some(v=>String(v).toLowerCase().includes(query.toLowerCase())));const grid=el('div',null,'grid');grid.append(...filtered.map(orderCard));content.append(grid);if(!filtered.length)empty('No matching orders');
+ }else if(activeView==='Inventory'){
+  content.append(el('p','Update stock, prices and availability','subtitle'));heading('Products & stock');const list=el('div',null,'list card');const filtered=inventory.filter(i=>String(i.name).toLowerCase().includes(query.toLowerCase()));for(const i of filtered){const row=el('div',null,'list-row');row.append(el('strong',i.name),el('span','Stock: '+(i.stock_qty??'—')),el('span','₹'+(i.price??'—')),badge(i.is_active?'Active':'Inactive'),button('Edit',()=>editStock(i)));list.append(row)}if(filtered.length)content.append(list);else empty(selected?'No matching products':'Select a store first');
+ }else if(activeView==='Stores'){
+  content.append(el('p','Manage your store locations and settings','subtitle'));heading('Your stores',button('+ Add store',()=>editStore()));const grid=el('div',null,'grid');for(const s of stores.filter(s=>(s.name+' '+s.address).toLowerCase().includes(query.toLowerCase()))){const c=card(s.name,s.address);c.append(badge(s.is_active?'Active':'Inactive'),button('Edit store →',()=>editStore(s)));grid.append(c)}content.append(grid);if(!grid.children.length)empty('No stores found');
+ }else{
+  content.append(el('p','Performance and recent admin activity','subtitle'));heading('Insights & activity');const grid=el('div',null,'grid');grid.append(card('Store metrics & low stock','View live performance and inventory alerts.',button('View report →',async()=>detail('Store metrics',await rpc('admin_store_metrics',{p_store:selected})))),card('Recent audit events','Review recent admin changes.',button('View activity →',async()=>detail('Recent audit events',await rpc('admin_recent_audit')))));content.append(grid);
+ }
 }
 onAuthStateChanged(auth,async user=>{try{if(!user){page('Vegetable Admin').append(button('Sign in with Google',login));return}page('Checking access');await bridge(user);await dashboard()}catch(error){page('Access unavailable').append(button('Sign out',()=>signOut(auth)),button('Retry',()=>dashboard()));showError(error)}});
 }
